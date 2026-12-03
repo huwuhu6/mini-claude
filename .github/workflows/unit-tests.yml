@@ -31,5 +31,8 @@ jobs:
         run: python -c "import subprocess; subprocess.run(['node','--version'],check=True); subprocess.run(['javac','-version'],check=True)"
       - run: python -m pytest tests/unit -q
       - run: python -m pytest tests/integration/test_cli_input.py tests/integration/test_loop_controller.py -q
+      - name: 检查工作区、命令执行和失败处理
+        if: matrix.python == '3.14'
+        run: python -m pytest tests/integration/test_runtime_context.py tests/integration/test_failure_intelligence.py -q
       - name: 确认测试未修改已跟踪内容
         run: git diff --exit-code

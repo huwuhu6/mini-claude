@@ -204,9 +204,9 @@ def test_background_launch_tracks_process_and_tail_logs():
         assert "background-output" in logs["stdout"]
 
 
-def test_long_bash_output_is_saved_and_can_be_read_in_windows():
+def test_long_bash_output_is_saved_and_can_be_read():
     with tempfile.TemporaryDirectory() as temp_dir:
-        workspace = Path(temp_dir)
+        workspace = Path(temp_dir).resolve()
         script = workspace / "emit_output.py"
         script.write_text(
             "for index in range(1, 202):\n"
