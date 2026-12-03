@@ -332,6 +332,7 @@ class TestShellSession:
         self.session.execute("cd src")
         assert self.session.cwd == (_PROJECT_ROOT / "src").resolve()
 
+    @pytest.mark.skipif(sys.platform != "win32", reason="covers Windows CMD drive-switch syntax")
     def test_windows_cd_drive_switch_syntax_updates_cwd(self, monkeypatch):
         target = (_PROJECT_ROOT / "src").resolve()
         monkeypatch.setattr("core.runtime_context.shell_session.sys.platform", "win32")
