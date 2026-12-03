@@ -9,6 +9,56 @@ from core.run_snapshot import decode_run
 from core.tools.base_tools import ToolResult
 
 
+@pytest.mark.parametrize("name", ["write_file", "edit_file"])
+@pytest.mark.parametrize("hitl", [False, True])
+def test_builtin_file_success_persists_applied_through_main_agent(agents, name, hitl):
+    arguments = {"path": "file.txt", "content": "updated"} if name == "write_file" else {
+        "path": "file.txt", "edits": [{"search": "original", "replace": "updated"}]}
+    call = {"id": "file-call", "type": "function", "function": {
+        "name": name, "arguments": json.dumps(arguments)}}
+    agent, provider = agents([{"tool_calls": [call]}, {}], pause_after=None)
+    agent.enable_checkpoints()
+    if hitl:
+        agent.enable_hitl()
+    agent.run("update the file")
+    run = agent._run_state.run_id
+    if hitl:
+        approval = agent.get_pending_approval(run)
+        agent.decide_approval(run, approval.approval_id, approved=True, actor="test")
+        agent.resume_checkpoint(run)
+    record = agent._checkpoint_store.load(run)
+    assert record["status"] == "completed" and record["journal"][0]["state"] == "COMPLETED"
+    assert (agent.workdir / "file.txt").read_text(encoding="utf-8") == "updated"
+    fact = json.loads(record["journal"][0]["result_json"])
+    assert (fact["result"], fact["effect"]) == ("SUCCESS", "APPLIED")
+    assert record["snapshot"]["run"]["tool_batch"]["results"]["file-call"] == fact
+    assert len(provider.requests) == 2
+
+
+@pytest.mark.parametrize("name", ["write_file", "edit_file"])
+@pytest.mark.parametrize("result,effect", [
+    ("SUCCESS", "APPLIED"), ("FAILED", "PARTIAL"), ("UNKNOWN", "UNCERTAIN"),
+])
+def test_file_wrappers_preserve_the_backend_result_object(agents, monkeypatch, name, result, effect):
+    from inspect import signature
+    agent, _ = agents()
+    expected = ToolResult("backend evidence", result=result, effect=effect,
+                          stdout="captured output", output_visibility={"evidence": "kept"})
+    received = []
+    backend_signature = signature(getattr(agent.tools, name))
+
+    def backend(*args, **kwargs):
+        received.append(dict(backend_signature.bind(*args, **kwargs).arguments))
+        return expected
+
+    monkeypatch.setattr(agent.tools, name, backend)
+    arguments = {"path": "file.txt", "content": "updated"} if name == "write_file" else {
+        "path": "file.txt", "edits": [{"search": "original", "replace": "updated"}]}
+    actual = agent.tool_registry.execute(name, arguments)
+    assert actual is expected  # Includes failure/unknown facts and all future metadata.
+    assert received == [arguments]
+
+
 def test_result_defaults_and_timeout_are_conservative():
     failed = ToolResult("failure", success=False)
     assert (failed.result, failed.effect) == ("FAILED", "UNCERTAIN")

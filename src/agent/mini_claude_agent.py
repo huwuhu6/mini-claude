@@ -1807,13 +1807,11 @@ class MiniClaudeAgent:
                           end_line: int = None) -> ToolResult:
         return self.tools.read_file(path, start_line, end_line)
 
-    def _handle_write_file(self, path: str, content: str) -> str:
-        result = self.tools.write_file(path, content)
-        return result.content
+    def _handle_write_file(self, path: str, content: str) -> ToolResult:
+        return self.tools.write_file(path, content)
 
-    def _handle_edit_file(self, path: str, edits: list) -> str:
-        result = self.tools.edit_file(path, edits)
-        return result.content
+    def _handle_edit_file(self, path: str, edits: list) -> ToolResult:
+        return self.tools.edit_file(path, edits)
 
     def _handle_update_agent_note(self, content: str) -> ToolResult:
         if len(content) > AgentNote.MAX_CHARS:
@@ -2247,8 +2245,7 @@ class MiniClaudeAgent:
             return False
         if result_text.startswith("错误:"):
             return True
-        # File tools return localized Harness failures after the dispatcher
-        # unwraps ToolResult.content.
+        # Recognize localized Harness failures from legacy string-only handlers.
         if "Harness" in result_text[:240] and any(
             marker in result_text[:240] for marker in ("失败", "拦截", "failed", "blocked")
         ):

@@ -514,3 +514,74 @@ Windows 使用本轮动态发现并确认的 Python 3.12.1，最终执行完整 
 本机 WSL 仅有 Docker Desktop 发行版，没有 Python；利用已有 `python:3.12-slim` 镜像运行 Linux Python 3.12.15，测试阶段禁网且不传入 Provider 密钥。临时容器第一次使用较早源码副本且子进程覆盖 PYTHONPATH 导致缺依赖，修正后 Windows 挂载目录版本仍到达 600 秒上限，均不计为通过。最终把同一源码和依赖放入原生 Linux 容器文件系统，六个相关测试文件结果为 190 passed、3 skipped；三个跳过均为 Windows CMD 专属语义。原 Windows 跳过的 10 项 POSIX 与 2 项符号链接用例全部通过，Checkpoint/HITL 的真实进程崩溃、竞争执行者与强杀恢复测试也在 Linux 通过。未将挂载目录超时归因为 Runtime 代码缺陷，也没有为此修改生产代码。
 
 第一个提交的独立副本入口/快照测试 63 passed；第二个提交的独立副本结果/证明/Store/Registry/入口/快照测试 145 passed，补充审批组 41 passed。最后状态的原三个新增回归文件 29 项和本次执行证明文件 24 项均在 Windows 全量中通过。不同验证组有重叠，不累加为测试总数。使用桩 Provider，未调用真实 API、运行正式 Evaluation 或改变外部项目状态。
+
+## 2026-10-22：真实 Provider 的强杀与恢复验证
+
+Commit: `52440ca`（受测 HEAD；本阶段只运行验证，未修改生产代码）
+Commit Description: `docs: 记录 Checkpoint 修复边界与验证证据`
+
+### Description
+
+此前强杀与故障注入使用确定性桩模型，已经验证数据库与工具状态，但不能证明真实 Provider 会接受恢复后的消息链，也不能证明真实模型生成的调用能完整经过审批、文件工具和持久化。用户明确授权一次小规模真实 API 验证，因此沿用当前配置的 DashScope / `deepseek-v4-flash-0731`，没有切换模型或凭据。
+
+任务是在隔离小项目创建带 assert 自测的 `slugify.py`，将文本转为小写 ASCII URL 标识，再读回检查并完成任务。验证只保留真实内置 read_file/write_file 工具，开启 SQLite 和 HITL，驱动通过公开审批 API 批准该隔离文件操作。实际模型生成工具调用，原始 Tool Call ID 和参数逐字段与 Journal 对照；没有使用 MockProvider、预填模型响应、替换文件 handler 或修改恢复逻辑。只有 Store._commit 前后的等待位置用于故障注入，由父进程 Popen.kill 强杀 worker，不能正常返回或通过抛异常收尾。
+
+### Result / Evidence
+
+| 崩溃窗口 | 强杀前已持久化事实 | 新进程结果 |
+| --- | --- | --- |
+| 首次文件写入的结果 COMMIT 已完成，但尚未返回原进程 | COMPLETED，原调用结果和消息已保存 | 不重放原写入，携带原 Tool Call ID 的 tool_result 请求真实 API，模型发起 read_file 后完成任务；最终 completed |
+| 文件已写，结果事务尚未 COMMIT | RUNNING，结果仍为空 | 两个新进程均恢复 UNKNOWN；文件证据为 POSTCONDITION_SATISFIED，继续请求被阻断，新增真实模型请求为零；原事实不变 |
+
+两个分支的产物各通过 6 项独立功能断言，恢复前后内容哈希、文件身份、mtime/ctime 均相同；安全分支最终日志只有一次 write_file 和一次 read_file。发送真实 API 前检查所有 tool_call/tool_result 配对，恢复请求确实保留原调用关联，并由服务端返回后续响应。验证执行在移除 API 凭据的子环境中，没有把模型最终文本当作任务验证。
+
+实际共 5 次 HTTP 请求，全部返回 200，API 报告 prompt_tokens=6,569、completion_tokens=3,221、total_tokens=9,790。全程设置最多 6 次 HTTP 请求、每次输出上限 1,536 tokens，并关闭 SDK 自动重试。没有根据旧价格常量推算费用。危险分支首个真实响应的工具参数 JSON 不完整，Runtime 在 handler 启动前拒绝并保存 FAILED/NONE、ARGUMENTS_REJECTED；模型收到真实反馈后使用新调用 ID 生成合法写入，之后才到达强杀窗口。服务端返回的 finish_reason 为 tool_calls；不能仅凭 token 数达到上限进一步认定原因。
+
+历史真实 API 验证原始日志未收录进仓库。仓库内可参照 [多场景验证](../checkpoint_multiscenario_validation.md) 查看判据并运行离线回归。脚本初始化的适配问题均发生在首次请求前，未计为 Runtime 或 Provider 失败。
+
+### Decision / Limitation
+
+本次确认真实 Provider → Agent → 审批 → 内置文件工具 → Checkpoint → 强杀 → 新进程恢复的两条路径可用。验证入口为公开 Python API，未覆盖交互 CLI、Shell、SubAgent 或所有崩溃位置；危险窗口应保持阻断，不代表自动解除 UNKNOWN 已实现。没有为这次验证再运行全部单元测试，也没有新增生产功能或正式 Benchmark。
+
+同时发现此前单测没有覆盖的元数据传播缺口：BaseTools.write_file 成功返回 APPLIED，但 MiniClaudeAgent._handle_write_file 只返回 result.content；Loop 随后按字符串重新构造 ToolResult，效果降为默认 UNCERTAIN。真实安全分支的结果因此是 SUCCESS/UNCERTAIN。_handle_edit_file 同样只返回 content，本次没有实际执行 edit_file。该缺口没有造成此次误重放或 UNKNOWN 绕过，但说明不能把底层工具的效果声明等同于主调用链已正确持久化该声明。保留此前“底层成功效果声明”的历史记录，以本阶段新证据补充其实际边界；先记录，未在本次验证中修改生产代码。
+
+## 2026-10-22：文件工具原样返回底层结果
+
+变更：保留文件工具的执行结果和效果字段。
+
+### Description
+
+真实 API 验证发现的字段丢失发生在两个很短的包装函数：底层工具已经返回包含文字、成功/失败、result、effect 等字段的 ToolResult，包装函数却只返回文字。主循环收到文字后重新创建 ToolResult，于是成功文件写入的 APPLIED 变成默认 UNCERTAIN，失败和未知结果也无法保留原有字段。
+
+本次仅让 `_handle_write_file`、`_handle_edit_file` 直接返回底层对象，并将返回类型标注改为 ToolResult。包装函数不重建结果、不推断效果、不补默认值；底层的成功、失败、未知以及其他输出字段均保留。主循环、SQLite、证据协议、工具输入和 Runtime 的 NONE 防护均未修改。另更新一条仍描述文件工具只返回文字的旧注释，保留原有字符串兼容判断。
+
+### Result / Evidence
+
+先新增 10 项回归并在原实现运行，得到 10 failed、0 error。四项使用真实 BaseTools、主 Agent 和 SQLite，分别验证 write_file/edit_file 在普通 Checkpoint 与 HITL 审批后，文件确实改变、Journal 与快照的结果均为 SUCCESS/APPLIED。六项验证两个包装函数保留底层 SUCCESS/APPLIED、FAILED/PARTIAL、UNKNOWN/UNCERTAIN 的原对象与参数，避免只修成功分支或再次重建默认值。修复后这 10 项全部通过。
+
+Windows Python 3.12.1 执行以下七个文件，共 264 passed、0 failed：test_checkpoint_result_semantics.py、test_checkpoint_file_evidence.py、test_tool_registry.py、test_tool_batch_message_closure.py、test_checkpoint_runtime.py、test_hitl_runtime.py、test_run_snapshot.py。它们覆盖字段保存、只读证据、工具注册、消息配对、进程崩溃恢复、审批和快照。本轮使用确定性模型，没有重复消耗真实 API。原始修复前/后输出和 JUnit XML 保存在外部目录 `checkpoint_file_wrapper_fix_20261022`，与前次真实 API 验证目录同级。
+
+### Decision / Limitation
+
+检查其他现行包装函数后，仍有两处同类转换：`mini_claude_agent.py` 的 `_handle_load_skill_dispatch`（当前 1815 行）只取 `_load_skill_internal` 返回的 content，丢失结果字段；`core/subagent.py:98` 的 `execute_tool` 将所有 ToolResult 转为文字，调用方随后按字符串前缀判断成败。前者属于技能加载，后者需要连同 SubAgent 的字符串调用接口一起修改。本次只修文件工具，将两处作为已确认的待处理问题，不扩展功能或改动 SubAgent 协议。read_file、前台 bash、search_code、count_occurrences、list_files 的主 Agent 正常返回路径已经保留底层 ToolResult，无需做相同修改。
+
+## 2026-10-22：连续强杀与真实 Shell 多场景验证
+
+本阶段只新增测试和记录，受测实现含上阶段当时尚未提交的包装层修复。
+Commit Description: `test: 验证连续强杀与 Shell 部分执行的恢复行为`
+
+### Description
+
+用户认为该功能应按中断场景是否恢复正确判断，而非追求性能数字，要求先设计多场景测试，必须包含真实模型；发现需大修的问题则暂缓，否则在计划验证完成后停手。本次先明确重复执行、UNKNOWN 错误放行和覆盖用户修改均不允许，再增加独立进程测试，没有修改生产代码。
+
+### Result / Evidence
+
+Windows Python 3.12.1 的新增测试共 11 项通过，包含 20 次父进程强杀，覆盖连续两次提交后强杀、恢复后第二项执行结果未提交时强杀、RUNNING 落盘但 handler 尚未启动时强杀、用户中途修改目标，以及真实 Shell 子进程在 Agent 死亡后继续写入。前三种各做三次独立任务。每次检查实际执行记录、文件和数据库，未知调用重复恢复仍阻断，不把测试知道 handler 未启动作为 Runtime 没有副作用的证明。
+
+真实 DashScope / `deepseek-v4-flash-0731` 完成两个库存 JSON 文件的小任务，两个场景各连续强杀两次。安全分支保留两项成功结果，携带原调用 ID 请求真实模型、读回文件并完成；危险分支第二项文件已写但结果未提交，两次新进程均 UNKNOWN，文件证据为后置条件已满足，新增模型请求为零。SQLite 独立复查确认成功写入已记录 SUCCESS/APPLIED，原未知事实没有被文件证据改写。
+
+正式场景 4 次 HTTP 200、5,677 tokens；准备试验另有 1 次 200、1,516 tokens，一次连接失败无响应。准备时先修正了脚本只接受相对文件名的判断，保留该次合法绝对路径调用与 CSV 内容含字面量反斜线 n 的记录，正式任务改为两个 JSON 文件，没有修改模型响应。终结任务重复打开还暴露脚本误以为必有活动 Run；修正脚本后复用已有强杀记录补查，没有重新执行工具。所有尝试分别存证，详细设计、命令与原始记录入口见 [多场景验证](../checkpoint_multiscenario_validation.md)。
+
+### Decision / Limitation
+
+没有观察到计划内的重复执行、UNKNOWN 错误放行或覆盖用户修改，按用户要求停止扩展。真实 Shell 实验确认父 Agent 死亡不代表子进程停止；当前恢复阻断可避免重复派发，但不会终止或回滚旧子进程。本轮不扩展进程管理，不把这项已知边界掩盖成完整 Shell 恢复。未覆盖断电、真实满盘、压缩全部窗口和 SubAgent，不从少量通过场景推算可靠率，也没有因此启动性能 Benchmark。
